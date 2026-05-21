@@ -1,0 +1,303 @@
+{
+  "name": "AI Agent - Анализ Требований",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "analyze-document",
+        "options": {
+          "responseMode": "responseNode"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.2,
+      "position": [240, 300],
+      "webhookId": "analyze-document"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const formData = item.json;\n  const file = formData.file;\n  const userRole = formData.user_role || 'Архитектор';\n  const saveToRag = formData.save_to_rag !== false;\n  \n  results.push({\n    json: {\n      file: file,\n      userRole: userRole,\n      saveToRag: saveToRag,\n      timestamp: new Date().toISOString()\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "parse-input",
+      "name": "Parse Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const docx = require('docx');\nconst mammoth = require('mammoth');\n\nasync function parseDocument(fileData) {\n  let content = '';\n  let title = 'Без названия';\n  \n  try {\n    if (fileData.mimeType.includes('wordprocessingml') || fileData.fileName.endsWith('.docx')) {\n      // Парсинг DOCX\n      const result = await mammoth.extractRawText({ buffer: Buffer.from(fileData.data, 'base64') });\n      content = result.value;\n      const lines = content.split('\\n').filter(line => line.trim().length > 0);\n      title = lines[0] || 'Без названия';\n    } else if (fileData.mimeType.includes('text/plain') || fileData.fileName.endsWith('.txt')) {\n      // Парсинг TXT\n      content = Buffer.from(fileData.data, 'base64').toString('utf-8');\n      const lines = content.split('\\n').filter(line => line.trim().length > 0);\n      title = lines[0] || 'Без названия';\n    } else if (fileData.mimeType.includes('pdf') || fileData.fileName.endsWith('.pdf')) {\n      // Для PDF нужен дополнительный парсер\n      content = '[PDF Content - требуется pdf-parse]';\n      title = fileData.fileName.replace('.pdf', '');\n    } else {\n      content = 'Неподдерживаемый формат файла';\n    }\n    \n    return {\n      success: true,\n      title: title,\n      content: content.substring(0, 50000),\n      fileName: fileData.fileName,\n      fileSize: fileData.data.length\n    };\n  } catch (error) {\n    return {\n      success: false,\n      error: error.message\n    };\n  }\n}\n\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const fileData = item.json.file;\n  const parsed = await parseDocument(fileData);\n  \n  results.push({\n    json: {\n      ...parsed,\n      userRole: item.json.userRole,\n      saveToRag: item.json.saveToRag,\n      timestamp: item.json.timestamp\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "document-parser",
+      "name": "Document Parser",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4",
+        "prompt": {
+          "values": [
+            {
+              "string": "Проанализируй следующий документ и разбей его на атомарные требования.\n\nЗаголовок: {{ $json.title }}\n\nСодержание:\n{{ $json.content }}\n\nДля каждого требования укажи:\n1. Факт (что требуется)\n2. Риск (уровень критичности: низкий/средний/высокий)\n3. Рекомендацию (как реализовать)\n4. Исполнителя (Архитектор/Разработчик/DevOps/Тестировщик/Аналитик)\n\nВерни результат в формате JSON массива:\n[\n  {\n    \"chapter\": \"Название главы\",\n    \"section\": \"Название раздела\",\n    \"paragraph\": \"Текст абзаца\",\n    \"fact\": \"Факт требования\",\n    \"risk\": \"Уровень риска\",\n    \"recommendation\": \"Рекомендация\",\n    \"executor\": \"Исполнитель\"\n  }\n]\n\nВажно: верни ТОЛЬКО JSON без дополнительного текста."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.3,
+          "maxTokens": 4000
+        }
+      },
+      "id": "ai-decomposer",
+      "name": "AI Decomposer",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.4,
+      "position": [900, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "openai-credential-id",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  try {\n    const aiResponse = item.json.output || item.json.text || item.json.message?.content;\n    let requirements = [];\n    \n    // Парсинг JSON из ответа AI\n    try {\n      const jsonMatch = aiResponse.match(/\\[\\s*\\{[\\s\\S]*\\}\\s*\\]/);\n      if (jsonMatch) {\n        requirements = JSON.parse(jsonMatch[0]);\n      } else {\n        requirements = JSON.parse(aiResponse);\n      }\n    } catch (parseError) {\n      console.error('Ошибка парсинга JSON:', parseError);\n      requirements = [{\n        chapter: 'Ошибка обработки',\n        section: 'Парсинг',\n        paragraph: 'Не удалось распарсить ответ AI',\n        fact: aiResponse.substring(0, 500),\n        risk: 'высокий',\n        recommendation: 'Проверить формат входных данных',\n        executor: 'Архитектор'\n      }];\n    }\n    \n    results.push({\n      json: {\n        documentTitle: item.json.title,\n        totalRequirements: requirements.length,\n        requirements: requirements,\n        userRole: item.json.userRole,\n        saveToRag: item.json.saveToRag,\n        processedAt: new Date().toISOString()\n      }\n    });\n  } catch (error) {\n    results.push({\n      json: {\n        error: error.message,\n        documentTitle: item.json.title,\n        processedAt: new Date().toISOString()\n      }\n    });\n  }\n}\n\nreturn results;"
+      },
+      "id": "parse-ai-response",
+      "name": "Parse AI Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.QDRANT_URL || 'http://localhost:6333' }}/collections/requirements/points?wait=true",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "points",
+              "value": "={{ $json.points }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "save-to-rag",
+      "name": "Save to RAG",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 200],
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const requirements = item.json.requirements || [];\n  const points = [];\n  \n  // Формирование точек для Qdrant\n  requirements.forEach((req, index) => {\n    const text = `${req.fact}. Риск: ${req.risk}. Рекомендация: ${req.recommendation}`;\n    \n    points.push({\n      id: `req_${Date.now()}_${index}`,\n      vector: null, // Вектор будет создан через text-embedding\n      payload: {\n        document_id: item.json.documentTitle.replace(/\\s+/g, '_'),\n        chapter_title: req.chapter,\n        section_title: req.section,\n        paragraph: req.paragraph,\n        fact: req.fact,\n        risk: req.risk,\n        recommendation: req.recommendation,\n        executor: req.executor,\n        created_at: new Date().toISOString()\n      }\n    });\n  });\n  \n  results.push({\n    json: {\n      documentTitle: item.json.documentTitle,\n      totalRequirements: requirements.length,\n      points: points,\n      saveToRag: item.json.saveToRag\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "prepare-rag-points",
+      "name": "Prepare RAG Points",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const requirements = item.json.requirements || [];\n  \n  // Генерация отчета\n  let report = `# Отчет по анализу документа: ${item.json.documentTitle}\\n\\n`;\n  report += `**Дата обработки:** ${item.json.processedAt}\\n`;\n  report += `**Всего требований:** ${requirements.length}\\n\\n`;\n  \n  // Группировка по исполнителям\n  const byExecutor = {};\n  requirements.forEach(req => {\n    if (!byExecutor[req.executor]) {\n      byExecutor[req.executor] = [];\n    }\n    byExecutor[req.executor].push(req);\n  });\n  \n  report += '## Распределение по исполнителям\\n\\n';\n  Object.entries(byExecutor).forEach(([executor, reqs]) => {\n    report += `### ${executor}: ${reqs.length} требований\\n`;\n  });\n  \n  report += '\\n## Детальный анализ\\n\\n';\n  \n  // Группировка по главам\n  const byChapter = {};\n  requirements.forEach(req => {\n    if (!byChapter[req.chapter]) {\n      byChapter[req.chapter] = {};\n    }\n    if (!byChapter[req.chapter][req.section]) {\n      byChapter[req.chapter][req.section] = [];\n    }\n    byChapter[req.chapter][req.section].push(req);\n  });\n  \n  Object.entries(byChapter).forEach(([chapter, sections]) => {\n    report += `### ${chapter}\\n\\n`;\n    Object.entries(sections).forEach(([section, reqs]) => {\n      report += `#### ${section}\\n\\n`;\n      reqs.forEach((req, idx) => {\n        report += `${idx + 1}. **Факт:** ${req.fact}\\n`;\n        report += `   - **Риск:** ${req.risk}\\n`;\n        report += `   - **Рекомендация:** ${req.recommendation}\\n`;\n        report += `   - **Исполнитель:** ${req.executor}\\n\\n`;\n      });\n    });\n  });\n  \n  // Статистика по рискам\n  const byRisk = { 'низкий': 0, 'средний': 0, 'высокий': 0 };\n  requirements.forEach(req => {\n    if (byRisk[req.risk] !== undefined) {\n      byRisk[req.risk]++;\n    }\n  });\n  \n  report += '\\n## Статистика рисков\\n\\n';\n  report += `- Высокий риск: ${byRisk['высокий']}\\n`;\n  report += `- Средний риск: ${byRisk['средний']}\\n`;\n  report += `- Низкий риск: ${byRisk['низкий']}\\n`;\n  \n  results.push({\n    json: {\n      ...item.json,\n      report: report,\n      stats: {\n        byExecutor: Object.fromEntries(Object.entries(byExecutor).map(([k, v]) => [k, v.length])),\n        byRisk: byRisk\n      }\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "report-generator",
+      "name": "Report Generator",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  success: true,\n  document_id: $json.documentTitle.replace(/\\s+/g, '_'),\n  title: $json.documentTitle,\n  total_requirements: $json.totalRequirements,\n  report: $json.report,\n  stats: $json.stats,\n  saved_to_rag: $json.saveToRag,\n  processed_at: $json.processedAt\n}, null, 2) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "X-Total-Requirements",
+                "value": "={{ $json.totalRequirements }}"
+              }
+            ]
+          }
+        }
+      },
+      "id": "response-node",
+      "name": "Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1780, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.saveToRag }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-save-rag",
+      "name": "If Save to RAG",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1120, 300]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Parse Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Input": {
+      "main": [
+        [
+          {
+            "node": "Document Parser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Document Parser": {
+      "main": [
+        [
+          {
+            "node": "AI Decomposer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Decomposer": {
+      "main": [
+        [
+          {
+            "node": "Parse AI Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse AI Response": {
+      "main": [
+        [
+          {
+            "node": "If Save to RAG",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Save to RAG": {
+      "main": [
+        [
+          {
+            "node": "Prepare RAG Points",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Report Generator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare RAG Points": {
+      "main": [
+        [
+          {
+            "node": "Save to RAG",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save to RAG": {
+      "main": [
+        [
+          {
+            "node": "Report Generator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report Generator": {
+      "main": [
+        [
+          {
+            "node": "Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "AI Agent",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z",
+      "id": "tag-1"
+    },
+    {
+      "name": "RAG",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z",
+      "id": "tag-2"
+    },
+    {
+      "name": "Document Analysis",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z",
+      "id": "tag-3"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2024-01-01T00:00:00.000Z",
+  "versionId": "workflow-version-1"
+}
